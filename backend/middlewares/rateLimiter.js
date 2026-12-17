@@ -1,7 +1,7 @@
 import dotenv from "dotenv";
 import { MemoryStore, rateLimit } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
-import { getRedisClient, reportRedisError } from "../config/redis.js";
+import { getRedisReadyClient, reportRedisError } from "../config/redis.js";
 
 dotenv.config({ path: "./config/config.env" });
 
@@ -11,8 +11,8 @@ const redisStore = (name) => {
 
   const remoteStore = new RedisStore({
     prefix: `${namespace}:rate-limit:${name}:`,
-    sendCommand: (command, ...args) => {
-      const client = getRedisClient();
+    sendCommand: async (command, ...args) => {
+      const client = await getRedisReadyClient();
       if (!client) return Promise.reject(new Error("REDIS_URL is not configured."));
       return client.call(command, ...args);
     },

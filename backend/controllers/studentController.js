@@ -14,6 +14,7 @@ const getCachedEligibility = (student, driveId, role) =>
     ttlSeconds: CACHE_TTL_SECONDS.eligibility,
     scopes: [`eligibility:student:${student._id}`, `eligibility:drive:${driveId}`],
     maxBytes: 16 * 1024,
+    validate: (value) => typeof value.isEligible === "boolean" && Array.isArray(value.ruleResults),
     load: () => evaluateEligibility(student, role.eligibilityCriteria),
   });
 
@@ -49,9 +50,19 @@ export const getAllDrives = catchAsyncErrors(async (req, res, next) => {
   const student = await StudentMaster.findById(req.user.studentRef);
   if (!student) return next(new ErrorHandler("Student profile not found.", 404));
 
-  const drives = await PlacementDrive.find({ isActive: true }).populate(
-    "company", "name logo industry website"
-  );
+  const drivePayload = await cacheAside({
+    key: "drives:active:base",
+    ttlSeconds: CACHE_TTL_SECONDS.activeDrives,
+    scopes: ["drives:active:list", "companies:list"],
+    validate: (value) => Array.isArray(value.data),
+    load: async () => {
+      const drives = await PlacementDrive.find({ isActive: true }).populate(
+        "company", "name logo industry website"
+      );
+      return { data: drives.map((drive) => drive.toObject()) };
+    },
+  });
+  const drives = drivePayload.data;
 
   const studentApps = await Application.find({ student: student._id }).select("driveId roleId status");
   const appliedMap = {};
@@ -61,12 +72,12 @@ export const getAllDrives = catchAsyncErrors(async (req, res, next) => {
     const openRoles = await Promise.all(drive.roles
       .filter((r) => r.applicationStatus === "Open")
       .map(async (role) => ({
-        ...role.toObject(),
+        ...role,
         eligibility: await getCachedEligibility(student, drive._id, role),
         applied: !!appliedMap[`${drive._id}_${role._id}`],
         appliedStatus: appliedMap[`${drive._id}_${role._id}`] || null,
       })));
-    return { ...drive.toObject(), roles: openRoles };
+    return { ...drive, roles: openRoles };
   }))).filter((d) => d.roles.length > 0);
 
   res.status(200).json({ success: true, count: result.length, data: result });
@@ -75,23 +86,34 @@ export const getAllDrives = catchAsyncErrors(async (req, res, next) => {
 // GET /api/v1/student/drives/:driveId
 export const getDriveDetail = catchAsyncErrors(async (req, res, next) => {
   const student = await StudentMaster.findById(req.user.studentRef);
-  const drive = await PlacementDrive.findById(req.params.driveId).populate(
-    "company", "name logo industry website description hrName hrEmail"
-  );
-  if (!drive) return next(new ErrorHandler("Drive not found.", 404));
+  const driveId = req.params.driveId;
+  const drivePayload = await cacheAside({
+    key: `drive:detail:${driveId}`,
+    ttlSeconds: CACHE_TTL_SECONDS.driveDetail,
+    scopes: [`drive:${driveId}`, `eligibility:drive:${driveId}`, "companies:list"],
+    validate: (value) => value.data && typeof value.data === "object" && Array.isArray(value.data.roles),
+    load: async () => {
+      const drive = await PlacementDrive.findById(driveId).populate(
+        "company", "name logo industry website description hrName hrEmail"
+      );
+      if (!drive) throw new ErrorHandler("Drive not found.", 404);
+      return { data: drive.toObject() };
+    },
+  });
+  const drive = drivePayload.data;
 
   const studentApps = await Application.find({ student: student._id, driveId: drive._id }).select("roleId status");
   const appliedMap = {};
   studentApps.forEach((a) => { appliedMap[String(a.roleId)] = a.status; });
 
   const rolesWithEligibility = await Promise.all(drive.roles.map(async (role) => ({
-    ...role.toObject(),
+    ...role,
     eligibility: await getCachedEligibility(student, drive._id, role),
     applied: !!appliedMap[String(role._id)],
     appliedStatus: appliedMap[String(role._id)] || null,
   })));
 
-  res.status(200).json({ success: true, data: { ...drive.toObject(), roles: rolesWithEligibility } });
+  res.status(200).json({ success: true, data: { ...drive, roles: rolesWithEligibility } });
 });
 
 // POST /api/v1/student/apply
@@ -143,13 +165,15 @@ export const applyToDrive = catchAsyncErrors(async (req, res, next) => {
     eligibilitySnapshot: { ...eligibility },
     isLocked: true,
   });
-  await invalidateApplicationData(application);
 
-  // Increment applicant count
-  await PlacementDrive.findOneAndUpdate(
-    { _id: driveId, "roles._id": roleId },
-    { $inc: { "roles.$.totalApplicants": 1 } }
-  );
+  try {
+    await PlacementDrive.findOneAndUpdate(
+      { _id: driveId, "roles._id": roleId },
+      { $inc: { "roles.$.totalApplicants": 1 } }
+    );
+  } finally {
+    await invalidateApplicationData(application, { applicantCountChanged: true });
+  }
 
   res.status(201).json({ success: true, message: "Application submitted successfully!", data: application });
 });
@@ -162,6 +186,7 @@ export const getMyApplications = catchAsyncErrors(async (req, res, next) => {
     key: `applications:student:${studentId}`,
     ttlSeconds: CACHE_TTL_SECONDS.applications,
     scopes: [`applications:student:${studentId}`],
+    validate: (value) => Array.isArray(value.data) && typeof value.count === "number",
     load: async () => {
       const applications = await Application.find({ student: student._id })
         .populate("company", "name logo")
@@ -183,6 +208,7 @@ export const getApplicationDetail = catchAsyncErrors(async (req, res, next) => {
     key: `application:status:${applicationId}:${studentId}`,
     ttlSeconds: CACHE_TTL_SECONDS.applications,
     scopes: [`application:${applicationId}`, `applications:student:${studentId}`],
+    validate: (value) => value.data && typeof value.data === "object" && !Array.isArray(value.data),
     load: async () => {
       const application = await Application.findOne({ _id: applicationId, student: student._id })
         .populate("company", "name logo")

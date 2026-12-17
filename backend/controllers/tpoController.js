@@ -8,7 +8,7 @@ import { Application } from "../models/Application.js";
 import { Result } from "../models/Result.js";
 import { parseStudentExcel, generateExcel } from "../services/excelService.js";
 import { bulkCreateNotifications } from "../services/notificationService.js";
-import { cacheAside } from "../utils/cache.js";
+import { cacheAside, CACHE_TTL_SECONDS } from "../utils/cache.js";
 import {
   invalidateApplicationData,
   invalidateCompany,
@@ -196,8 +196,9 @@ export const createCompany = catchAsyncErrors(async (req, res, next) => {
 export const getAllCompanies = catchAsyncErrors(async (req, res, next) => {
   const payload = await cacheAside({
     key: "companies:list",
-    ttlSeconds: 300,
+    ttlSeconds: CACHE_TTL_SECONDS.companies,
     scopes: ["companies:list"],
+    validate: (value) => Array.isArray(value.data) && typeof value.count === "number",
     load: async () => {
       const companies = await Company.find().sort({ name: 1 });
       return { success: true, count: companies.length, data: companies };
@@ -254,7 +255,8 @@ export const getDriveById = catchAsyncErrors(async (req, res, next) => {
   const payload = await cacheAside({
     key: `eligibility:criteria:${driveId}`,
     ttlSeconds: CACHE_TTL_SECONDS.eligibility,
-    scopes: [`eligibility:drive:${driveId}`, "companies:list"],
+    scopes: [`eligibility:drive:${driveId}`, `drive:${driveId}`, "companies:list"],
+    validate: (value) => value.data && typeof value.data === "object" && Array.isArray(value.data.roles),
     load: async () => {
       const drive = await PlacementDrive.findById(driveId).populate("company", "name logo hrEmail hrName");
       if (!drive) throw new ErrorHandler("Drive not found.", 404);

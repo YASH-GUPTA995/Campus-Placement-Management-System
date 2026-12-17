@@ -8,7 +8,7 @@ import { StudentMaster } from "../models/StudentMaster.js";
 import { User } from "../models/User.js";
 import { generateExcel } from "../services/excelService.js";
 import { bulkCreateNotifications } from "../services/notificationService.js";
-import { cacheAside } from "../utils/cache.js";
+import { cacheAside, CACHE_TTL_SECONDS } from "../utils/cache.js";
 import { invalidateApplicationsData } from "../services/cacheInvalidation.js";
 
 // GET /api/v1/company/dashboard
@@ -38,8 +38,9 @@ export const getMyDrives = catchAsyncErrors(async (req, res, next) => {
   const companyId = String(company._id);
   const payload = await cacheAside({
     key: `company:drives:${companyId}`,
-    ttlSeconds: 120,
+    ttlSeconds: CACHE_TTL_SECONDS.companyDrives,
     scopes: [`company:drives:${companyId}`, `applications:company:${companyId}`],
+    validate: (value) => Array.isArray(value.data) && typeof value.count === "number",
     load: async () => {
       const drives = await PlacementDrive.find({ company: company._id }).sort({ createdAt: -1 });
       return { success: true, count: drives.length, data: drives };
@@ -237,8 +238,9 @@ export const getCompanyProfile = catchAsyncErrors(async (req, res, next) => {
   const companyId = String(req.user.companyRef);
   const payload = await cacheAside({
     key: `company:${companyId}`,
-    ttlSeconds: 600,
+    ttlSeconds: CACHE_TTL_SECONDS.companyProfile,
     scopes: [`company:${companyId}`],
+    validate: (value) => value.data && typeof value.data === "object" && !Array.isArray(value.data),
     load: async () => {
       const company = await Company.findById(companyId);
       if (!company) throw new ErrorHandler("Company profile not found.", 404);

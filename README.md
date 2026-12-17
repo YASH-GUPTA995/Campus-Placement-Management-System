@@ -110,7 +110,16 @@ Redis is an optional cache and rate-limit store. To run it locally with Docker:
 docker run --name placement-nexus-redis -p 6379:6379 -d redis:7-alpine
 ```
 
-Without `REDIS_URL`, API data is read from MongoDB and rate limiting uses the process-local store. Redis cache checks can be run with `cd backend && npm run test:redis` while Redis is available.
+Without `REDIS_URL`, API data is read from MongoDB and rate limiting uses the process-local store. During a Redis outage, Redis-backed limiters fall back to per-process memory and retry Redis after 30 seconds; rate-limit counters are not shared across instances during that fallback.
+
+Cache keys use the configured namespace (default `placement-nexus:v1`) and scoped Redis index sets. Lua scripts verify generation tokens when reading/writing; invalidation atomically rotates those tokens and removes only indexed keys, preventing an older in-flight load from repopulating stale data without using `KEYS` scans.
+
+Run the Redis checks while a Redis server is available:
+
+```bash
+cd backend
+npm run test:redis
+```
 
 Also open `backend/seed.js` and set the first TPO admin's credentials:
 
