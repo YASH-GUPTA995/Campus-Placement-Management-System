@@ -95,12 +95,22 @@ cd Campus-Placement-Management-System
 Open `backend/config/config.env` and fill in your own values:
 
 ```env
-MONGO_URI=<your MongoDB Atlas connection string>
+MONGO_URL=<your MongoDB Atlas connection string>
 JWT_SECRET_KEY=<any random string, min 32 characters>
 CLOUDINARY_CLOUD_NAME=<from Cloudinary dashboard>
 CLOUDINARY_API_KEY=<from Cloudinary dashboard>
 CLOUDINARY_API_SECRET=<from Cloudinary dashboard>
+REDIS_URL=redis://127.0.0.1:6379
+REDIS_NAMESPACE=placement-nexus:local
 ```
+
+Redis is an optional cache and rate-limit store. To run it locally with Docker:
+
+```bash
+docker run --name placement-nexus-redis -p 6379:6379 -d redis:7-alpine
+```
+
+Without `REDIS_URL`, API data is read from MongoDB and rate limiting uses the process-local store. Redis cache checks can be run with `cd backend && npm run test:redis` while Redis is available.
 
 Also open `backend/seed.js` and set the first TPO admin's credentials:
 
@@ -258,6 +268,8 @@ All routes require a JWT (via HTTP-only cookie) except login/register.
 | Files | Cloudinary |
 
 Update the `.env` file in each frontend with the deployed backend URL before building.
+
+For Redis on Render, create an Upstash Redis database and copy its TLS/TCP connection URL (`rediss://...`) into the backend Web Service's `REDIS_URL` environment variable. Set `REDIS_NAMESPACE` to a deployment-specific value such as `placement-nexus:production`; keep credentials in Render's environment settings, never in the repository. No Render manifest is present in this repository, so configure these on the existing service directly.
 
 ---
 

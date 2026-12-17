@@ -8,6 +8,15 @@ import { Application } from "../models/Application.js";
 import { Result } from "../models/Result.js";
 import { parseStudentExcel, generateExcel } from "../services/excelService.js";
 import { bulkCreateNotifications } from "../services/notificationService.js";
+import { cacheAside } from "../utils/cache.js";
+import {
+  invalidateApplicationData,
+  invalidateCompany,
+  invalidateCompanyDrives,
+  invalidateDriveData,
+  invalidateStudentEligibility,
+  invalidateStudentsEligibility,
+} from "../services/cacheInvalidation.js";
 import fs from "fs";
 
 // ── EXCEL IMPORT ─────────────────────────────────────────────────────────────
@@ -28,40 +37,47 @@ export const importStudentExcel = catchAsyncErrors(async (req, res, next) => {
   if (fs.existsSync(file.tempFilePath)) fs.unlinkSync(file.tempFilePath);
 
   let imported = 0, updated = 0;
+  const changedStudentIds = [];
 
-  for (const s of students) {
-    const existing = await StudentMaster.findOne({ rollNumber: s.rollNumber });
-    if (existing) {
-      // Update academic fields only — preserve userId, isRegistered, applicationUnlocked
-      await StudentMaster.findOneAndUpdate(
-        { rollNumber: s.rollNumber },
-        {
-          $set: {
-            collegeEmail: s.collegeEmail,
-            personalEmail: s.personalEmail,
-            fullName: s.fullName,
-            branch: s.branch,
-            dateOfBirth: s.dateOfBirth,
-            gender: s.gender,
-            cgpa: s.cgpa,
-            contactNumber: s.contactNumber,
-            nationality: s.nationality,
-            permanentAddress: s.permanentAddress,
-            tenth: s.tenth,
-            twelfth: s.twelfth,
-            activeBacklogs: s.activeBacklogs,
-            eligibleForCTC: s.eligibleForCTC,
-            isPWD: s.isPWD,
-            graduationYear: s.graduationYear,
+  try {
+    for (const s of students) {
+      const existing = await StudentMaster.findOne({ rollNumber: s.rollNumber });
+      if (existing) {
+        // Update academic fields only — preserve userId, isRegistered, applicationUnlocked
+        const updatedStudent = await StudentMaster.findOneAndUpdate(
+          { rollNumber: s.rollNumber },
+          {
+            $set: {
+              collegeEmail: s.collegeEmail,
+              personalEmail: s.personalEmail,
+              fullName: s.fullName,
+              branch: s.branch,
+              dateOfBirth: s.dateOfBirth,
+              gender: s.gender,
+              cgpa: s.cgpa,
+              contactNumber: s.contactNumber,
+              nationality: s.nationality,
+              permanentAddress: s.permanentAddress,
+              tenth: s.tenth,
+              twelfth: s.twelfth,
+              activeBacklogs: s.activeBacklogs,
+              eligibleForCTC: s.eligibleForCTC,
+              isPWD: s.isPWD,
+              graduationYear: s.graduationYear,
+            },
           },
-        },
-        { new: true }
-      );
-      updated++;
-    } else {
-      await StudentMaster.create(s);
-      imported++;
+          { new: true }
+        );
+        if (updatedStudent) changedStudentIds.push(updatedStudent._id);
+        updated++;
+      } else {
+        const createdStudent = await StudentMaster.create(s);
+        changedStudentIds.push(createdStudent._id);
+        imported++;
+      }
     }
+  } finally {
+    await invalidateStudentsEligibility(changedStudentIds);
   }
 
   res.status(200).json({
@@ -113,6 +129,7 @@ export const updateStudent = catchAsyncErrors(async (req, res, next) => {
     { new: true, runValidators: true }
   );
   if (!student) return next(new ErrorHandler("Student not found.", 404));
+  await invalidateStudentEligibility(student._id);
   res.status(200).json({ success: true, message: "Student record updated.", data: student });
 });
 
@@ -125,10 +142,11 @@ export const unlockStudentApplication = catchAsyncErrors(async (req, res, next) 
 
   if (driveId && roleId) {
     // Unlock a specific application (delete the lock so they can re-apply)
-    await Application.findOneAndUpdate(
+    const application = await Application.findOneAndUpdate(
       { student: student._id, driveId, roleId },
       { isLocked: false }
     );
+    if (application) await invalidateApplicationData(application);
   } else {
     // General unlock flag
     student.applicationUnlocked = true;
@@ -165,6 +183,7 @@ export const createCompany = catchAsyncErrors(async (req, res, next) => {
   // Link back
   companyUser.companyRef = company._id;
   await companyUser.save({ validateBeforeSave: false });
+  await invalidateCompany(company._id);
 
   res.status(201).json({
     success: true,
@@ -175,14 +194,23 @@ export const createCompany = catchAsyncErrors(async (req, res, next) => {
 
 // GET /api/v1/tpo/companies
 export const getAllCompanies = catchAsyncErrors(async (req, res, next) => {
-  const companies = await Company.find().sort({ name: 1 });
-  res.status(200).json({ success: true, count: companies.length, data: companies });
+  const payload = await cacheAside({
+    key: "companies:list",
+    ttlSeconds: 300,
+    scopes: ["companies:list"],
+    load: async () => {
+      const companies = await Company.find().sort({ name: 1 });
+      return { success: true, count: companies.length, data: companies };
+    },
+  });
+  res.status(200).json(payload);
 });
 
 // PUT /api/v1/tpo/companies/:id
 export const updateCompany = catchAsyncErrors(async (req, res, next) => {
   const company = await Company.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true, runValidators: true });
   if (!company) return next(new ErrorHandler("Company not found.", 404));
+  await invalidateCompany(company._id);
   res.status(200).json({ success: true, message: "Company updated.", data: company });
 });
 
@@ -201,6 +229,7 @@ export const createDrive = catchAsyncErrors(async (req, res, next) => {
     roles: roles || [],
     createdBy: req.user._id,
   });
+  await invalidateCompanyDrives(companyDoc._id);
 
   res.status(201).json({ success: true, message: "Placement drive created.", data: drive });
 });
@@ -221,15 +250,25 @@ export const getAllDrives = catchAsyncErrors(async (req, res, next) => {
 
 // GET /api/v1/tpo/drives/:id
 export const getDriveById = catchAsyncErrors(async (req, res, next) => {
-  const drive = await PlacementDrive.findById(req.params.id).populate("company", "name logo hrEmail hrName");
-  if (!drive) return next(new ErrorHandler("Drive not found.", 404));
-  res.status(200).json({ success: true, data: drive });
+  const driveId = req.params.id;
+  const payload = await cacheAside({
+    key: `eligibility:criteria:${driveId}`,
+    ttlSeconds: CACHE_TTL_SECONDS.eligibility,
+    scopes: [`eligibility:drive:${driveId}`, "companies:list"],
+    load: async () => {
+      const drive = await PlacementDrive.findById(driveId).populate("company", "name logo hrEmail hrName");
+      if (!drive) throw new ErrorHandler("Drive not found.", 404);
+      return { success: true, data: drive };
+    },
+  });
+  res.status(200).json(payload);
 });
 
 // PUT /api/v1/tpo/drives/:id
 export const updateDrive = catchAsyncErrors(async (req, res, next) => {
   const drive = await PlacementDrive.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true, runValidators: true });
   if (!drive) return next(new ErrorHandler("Drive not found.", 404));
+  await invalidateDriveData(drive);
   res.status(200).json({ success: true, message: "Drive updated.", data: drive });
 });
 
@@ -239,6 +278,7 @@ export const addRoleToDrive = catchAsyncErrors(async (req, res, next) => {
   if (!drive) return next(new ErrorHandler("Drive not found.", 404));
   drive.roles.push(req.body);
   await drive.save();
+  await invalidateDriveData(drive);
   res.status(201).json({ success: true, message: "Role added to drive.", data: drive });
 });
 
@@ -254,6 +294,7 @@ export const updateRoleStatus = catchAsyncErrors(async (req, res, next) => {
     { new: true }
   );
   if (!drive) return next(new ErrorHandler("Drive or role not found.", 404));
+  await invalidateDriveData(drive);
 
   // If opening, notify all eligible students
   if (status === "Open") {
@@ -308,6 +349,7 @@ export const updateApplicationStatus = catchAsyncErrors(async (req, res, next) =
     { new: true }
   );
   if (!application) return next(new ErrorHandler("Application not found.", 404));
+  await invalidateApplicationData(application);
   res.status(200).json({ success: true, message: "Application status updated.", data: application });
 });
 

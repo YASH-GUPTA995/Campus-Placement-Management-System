@@ -3,6 +3,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import fileUpload from "express-fileupload";
 import { errorMiddleware } from "./middlewares/error.js";
+import { generalApiLimiter } from "./middlewares/rateLimiter.js";
 import dotenv from "dotenv";
 
 // Routes
@@ -14,6 +15,7 @@ import tpoRoutes from "./routes/tpoRoutes.js";
 dotenv.config({ path: "./config/config.env" });
 
 const app = express();
+app.set("trust proxy", 1);
 
 const allowedOrigins = [
   process.env.FRONTEND_URL_STUDENT,
@@ -39,6 +41,7 @@ app.use(
 app.options("*", cors());
 
 app.use(cookieParser());
+app.use("/api/v1", generalApiLimiter);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(

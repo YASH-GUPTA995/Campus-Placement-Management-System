@@ -1,6 +1,7 @@
 import app from "./app.js";
 import cloudinary from "cloudinary";
 import { dbConnection } from "./database/dbConnection.js";
+import { closeRedis } from "./config/redis.js";
 import dotenv from "dotenv";
 
 // dotenv.config({ path: "./config/config.env" });
@@ -17,6 +18,16 @@ dbConnection();
 
 
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
+
+const shutdown = (signal) => {
+  console.info(`[server] ${signal} received; closing HTTP and Redis connections.`);
+  server.close(async () => {
+    await closeRedis();
+  });
+};
+
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));

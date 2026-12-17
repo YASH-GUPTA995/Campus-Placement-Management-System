@@ -5,6 +5,17 @@ import { PlacementDrive } from "../models/PlacementDrive.js";
 import { Application } from "../models/Application.js";
 import { Notification } from "../models/Notification.js";
 import { evaluateEligibility } from "../services/eligibilityEngine.js";
+import { cacheAside, CACHE_TTL_SECONDS } from "../utils/cache.js";
+import { invalidateApplicationData } from "../services/cacheInvalidation.js";
+
+const getCachedEligibility = (student, driveId, role) =>
+  cacheAside({
+    key: `eligibility:${driveId}:${role._id}:${student._id}`,
+    ttlSeconds: CACHE_TTL_SECONDS.eligibility,
+    scopes: [`eligibility:student:${student._id}`, `eligibility:drive:${driveId}`],
+    maxBytes: 16 * 1024,
+    load: () => evaluateEligibility(student, role.eligibilityCriteria),
+  });
 
 // GET /api/v1/student/dashboard
 export const getDashboard = catchAsyncErrors(async (req, res, next) => {
@@ -46,17 +57,17 @@ export const getAllDrives = catchAsyncErrors(async (req, res, next) => {
   const appliedMap = {};
   studentApps.forEach((a) => { appliedMap[`${a.driveId}_${a.roleId}`] = a.status; });
 
-  const result = drives.map((drive) => {
-    const openRoles = drive.roles
+  const result = (await Promise.all(drives.map(async (drive) => {
+    const openRoles = await Promise.all(drive.roles
       .filter((r) => r.applicationStatus === "Open")
-      .map((role) => ({
+      .map(async (role) => ({
         ...role.toObject(),
-        eligibility: evaluateEligibility(student, role.eligibilityCriteria),
+        eligibility: await getCachedEligibility(student, drive._id, role),
         applied: !!appliedMap[`${drive._id}_${role._id}`],
         appliedStatus: appliedMap[`${drive._id}_${role._id}`] || null,
-      }));
+      })));
     return { ...drive.toObject(), roles: openRoles };
-  }).filter((d) => d.roles.length > 0);
+  }))).filter((d) => d.roles.length > 0);
 
   res.status(200).json({ success: true, count: result.length, data: result });
 });
@@ -73,12 +84,12 @@ export const getDriveDetail = catchAsyncErrors(async (req, res, next) => {
   const appliedMap = {};
   studentApps.forEach((a) => { appliedMap[String(a.roleId)] = a.status; });
 
-  const rolesWithEligibility = drive.roles.map((role) => ({
+  const rolesWithEligibility = await Promise.all(drive.roles.map(async (role) => ({
     ...role.toObject(),
-    eligibility: evaluateEligibility(student, role.eligibilityCriteria),
+    eligibility: await getCachedEligibility(student, drive._id, role),
     applied: !!appliedMap[String(role._id)],
     appliedStatus: appliedMap[String(role._id)] || null,
-  }));
+  })));
 
   res.status(200).json({ success: true, data: { ...drive.toObject(), roles: rolesWithEligibility } });
 });
@@ -103,6 +114,7 @@ export const applyToDrive = catchAsyncErrors(async (req, res, next) => {
       return next(new ErrorHandler("You have already applied for this role. Contact TPO to reopen.", 409));
     // If TPO unlocked, allow re-application by deleting old and creating new
     await existing.deleteOne();
+    await invalidateApplicationData(existing);
   }
 
   const drive = await PlacementDrive.findById(driveId).populate("company", "name");
@@ -131,6 +143,7 @@ export const applyToDrive = catchAsyncErrors(async (req, res, next) => {
     eligibilitySnapshot: { ...eligibility },
     isLocked: true,
   });
+  await invalidateApplicationData(application);
 
   // Increment applicant count
   await PlacementDrive.findOneAndUpdate(
@@ -144,22 +157,41 @@ export const applyToDrive = catchAsyncErrors(async (req, res, next) => {
 // GET /api/v1/student/applications
 export const getMyApplications = catchAsyncErrors(async (req, res, next) => {
   const student = await StudentMaster.findById(req.user.studentRef);
-  const applications = await Application.find({ student: student._id })
-    .populate("company", "name logo")
-    .populate("driveId", "academicYear type roles")
-    .sort({ submittedAt: -1 });
+  const studentId = String(student._id);
+  const payload = await cacheAside({
+    key: `applications:student:${studentId}`,
+    ttlSeconds: CACHE_TTL_SECONDS.applications,
+    scopes: [`applications:student:${studentId}`],
+    load: async () => {
+      const applications = await Application.find({ student: student._id })
+        .populate("company", "name logo")
+        .populate("driveId", "academicYear type roles")
+        .sort({ submittedAt: -1 });
+      return { success: true, count: applications.length, data: applications };
+    },
+  });
 
-  res.status(200).json({ success: true, count: applications.length, data: applications });
+  res.status(200).json(payload);
 });
 
 // GET /api/v1/student/applications/:id
 export const getApplicationDetail = catchAsyncErrors(async (req, res, next) => {
   const student = await StudentMaster.findById(req.user.studentRef);
-  const application = await Application.findOne({ _id: req.params.id, student: student._id })
-    .populate("company", "name logo")
-    .populate("driveId", "academicYear type roles");
-  if (!application) return next(new ErrorHandler("Application not found.", 404));
-  res.status(200).json({ success: true, data: application });
+  const studentId = String(student._id);
+  const applicationId = req.params.id;
+  const payload = await cacheAside({
+    key: `application:status:${applicationId}:${studentId}`,
+    ttlSeconds: CACHE_TTL_SECONDS.applications,
+    scopes: [`application:${applicationId}`, `applications:student:${studentId}`],
+    load: async () => {
+      const application = await Application.findOne({ _id: applicationId, student: student._id })
+        .populate("company", "name logo")
+        .populate("driveId", "academicYear type roles");
+      if (!application) throw new ErrorHandler("Application not found.", 404);
+      return { success: true, data: application };
+    },
+  });
+  res.status(200).json(payload);
 });
 
 // GET /api/v1/student/profile

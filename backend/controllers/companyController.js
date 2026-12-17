@@ -8,6 +8,8 @@ import { StudentMaster } from "../models/StudentMaster.js";
 import { User } from "../models/User.js";
 import { generateExcel } from "../services/excelService.js";
 import { bulkCreateNotifications } from "../services/notificationService.js";
+import { cacheAside } from "../utils/cache.js";
+import { invalidateApplicationsData } from "../services/cacheInvalidation.js";
 
 // GET /api/v1/company/dashboard
 export const getDashboard = catchAsyncErrors(async (req, res, next) => {
@@ -32,8 +34,18 @@ export const getDashboard = catchAsyncErrors(async (req, res, next) => {
 // GET /api/v1/company/drives
 export const getMyDrives = catchAsyncErrors(async (req, res, next) => {
   const company = await Company.findById(req.user.companyRef);
-  const drives = await PlacementDrive.find({ company: company._id }).sort({ createdAt: -1 });
-  res.status(200).json({ success: true, count: drives.length, data: drives });
+  if (!company) return next(new ErrorHandler("Company profile not found.", 404));
+  const companyId = String(company._id);
+  const payload = await cacheAside({
+    key: `company:drives:${companyId}`,
+    ttlSeconds: 120,
+    scopes: [`company:drives:${companyId}`, `applications:company:${companyId}`],
+    load: async () => {
+      const drives = await PlacementDrive.find({ company: company._id }).sort({ createdAt: -1 });
+      return { success: true, count: drives.length, data: drives };
+    },
+  });
+  res.status(200).json(payload);
 });
 
 // GET /api/v1/company/drives/:driveId/roles/:roleId/applicants
@@ -151,13 +163,19 @@ export const uploadAndPublishResult = catchAsyncErrors(async (req, res, next) =>
   const allApplications = await Application.find({ driveId, roleId });
 
   const selectedList = [];
-  for (const app of allApplications) {
-    const isSelected = selectedStudentIds.some((id) => String(id) === String(app.student));
-    app.status = isSelected ? "Selected" : "Rejected";
-    await app.save();
-    if (isSelected) {
-      selectedList.push({ applicationId: app._id, student: app.student });
+  const changedApplications = [];
+  try {
+    for (const app of allApplications) {
+      const isSelected = selectedStudentIds.some((id) => String(id) === String(app.student));
+      app.status = isSelected ? "Selected" : "Rejected";
+      await app.save();
+      changedApplications.push(app);
+      if (isSelected) {
+        selectedList.push({ applicationId: app._id, student: app.student });
+      }
     }
+  } finally {
+    if (changedApplications.length) await invalidateApplicationsData(changedApplications);
   }
 
   // Upsert Result document
@@ -216,7 +234,16 @@ export const uploadAndPublishResult = catchAsyncErrors(async (req, res, next) =>
 
 // GET /api/v1/company/profile
 export const getCompanyProfile = catchAsyncErrors(async (req, res, next) => {
-  const company = await Company.findById(req.user.companyRef);
-  if (!company) return next(new ErrorHandler("Company profile not found.", 404));
-  res.status(200).json({ success: true, data: company });
+  const companyId = String(req.user.companyRef);
+  const payload = await cacheAside({
+    key: `company:${companyId}`,
+    ttlSeconds: 600,
+    scopes: [`company:${companyId}`],
+    load: async () => {
+      const company = await Company.findById(companyId);
+      if (!company) throw new ErrorHandler("Company profile not found.", 404);
+      return { success: true, data: company };
+    },
+  });
+  res.status(200).json(payload);
 });
